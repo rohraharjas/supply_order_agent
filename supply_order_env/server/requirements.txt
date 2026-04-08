@@ -1,0 +1,8 @@
+openenv-core
+fastapi
+uvicorn
+pydantic
+uv
+requests
+openai
+dotenv
