@@ -7,10 +7,11 @@
 """Supply Order Env Environment."""
 
 from .client import SupplyOrderEnv
-from .models import SupplyOrderAction, SupplyOrderObservation
+from .models import SupplierState, SupplierObservation, SupplierAction
 
 __all__ = [
-    "SupplyOrderAction",
-    "SupplyOrderObservation",
+    "SupplierState",
+    "SupplierObservation",
+    "SupplierAction",
     "SupplyOrderEnv",
 ]

@@ -58,7 +58,7 @@ def metadata():
 
 
 @app.post("/reset", response_model=SupplierObservation)
-def reset(req: ResetRequest):
+def reset(req: ResetRequest = ResetRequest()):
     env = get_or_create(req.session_id, task=req.task or "medium")
     obs = env.reset(task=req.task)
     return obs
@@ -74,7 +74,7 @@ def step(req: StepRequest):
 
 
 @app.post("/state", response_model=SupplierState)
-def state(req: StateRequest):
+def state(req: StateRequest = StateRequest()):
     env = _sessions.get(req.session_id)
     if env is None:
         raise HTTPException(status_code=400, detail="Session not found. Call /reset first.")
@@ -82,7 +82,7 @@ def state(req: StateRequest):
 
 
 @app.post("/close")
-def close(req: StateRequest):
+def close(req: StateRequest = StateRequest()):
     if req.session_id in _sessions:
         _sessions[req.session_id].close()
         del _sessions[req.session_id]

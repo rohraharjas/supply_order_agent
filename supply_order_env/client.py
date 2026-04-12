@@ -6,11 +6,11 @@ from openenv.core import EnvClient
 from openenv.core.client_types import StepResult
 from openenv.core.env_server.types import State
 
-from .models import SupplyOrderAction, SupplyOrderObservation
+from .models import SupplierAction, SupplierObservation, SupplierState
 
 
 class SupplyOrderEnv(
-    EnvClient[SupplyOrderAction, SupplyOrderObservation, State]
+    EnvClient[SupplierAction, SupplierObservation, SupplierState]
 ):
     """
     Client for the Supply Order Env Environment.
@@ -25,7 +25,7 @@ class SupplyOrderEnv(
         ...     result = client.reset()
         ...     print(result.observation.echoed_message)
         ...
-        ...     result = client.step(SupplyOrderAction(message="Hello!"))
+        ...     result = client.step(SupplierAction(message="Hello!"))
         ...     print(result.observation.echoed_message)
 
     Example with Docker:
@@ -33,17 +33,17 @@ class SupplyOrderEnv(
         >>> client = SupplyOrderEnv.from_docker_image("supply_order_env-env:latest")
         >>> try:
         ...     result = client.reset()
-        ...     result = client.step(SupplyOrderAction(message="Test"))
+        ...     result = client.step(SupplierAction(message="Test"))
         ... finally:
         ...     client.close()
     """
 
-    def _step_payload(self, action: SupplyOrderAction) -> Dict:
+    def _step_payload(self, action: SupplierAction) -> Dict:
         """
-        Convert SupplyOrderAction to JSON payload for step message.
+        Convert SupplierAction to JSON payload for step message.
 
         Args:
-            action: SupplyOrderAction instance
+            action: SupplierAction instance
 
         Returns:
             Dictionary representation suitable for JSON encoding
@@ -52,18 +52,18 @@ class SupplyOrderEnv(
             "message": action.message,
         }
 
-    def _parse_result(self, payload: Dict) -> StepResult[SupplyOrderObservation]:
+    def _parse_result(self, payload: Dict) -> StepResult[SupplierObservation]:
         """
-        Parse server response into StepResult[SupplyOrderObservation].
+        Parse server response into StepResult[SupplierObservation].
 
         Args:
             payload: JSON response data from server
 
         Returns:
-            StepResult with SupplyOrderObservation
+            StepResult with SupplierObservation
         """
         obs_data = payload.get("observation", {})
-        observation = SupplyOrderObservation(
+        observation = SupplierObservation(
             echoed_message=obs_data.get("echoed_message", ""),
             message_length=obs_data.get("message_length", 0),
             done=payload.get("done", False),
@@ -77,7 +77,7 @@ class SupplyOrderEnv(
             done=payload.get("done", False),
         )
 
-    def _parse_state(self, payload: Dict) -> State:
+    def _parse_state(self, payload: Dict) -> SupplierState:
         """
         Parse server response into State object.
 
