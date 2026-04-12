@@ -1,273 +1,394 @@
 from __future__ import annotations
-
+ 
 import math
 import random
 import uuid
-from typing import Any, Dict, Optional, Tuple
-
+from typing import Any, Dict, List, Optional, Tuple
+ 
 try:
-    from ..models import SupplierAction, SupplierObservation, SupplierState
+    from .catalog import SKUS, SKU, Supplier, suppliers_for_sku
+    from ..models import (
+        SupplierAction, SupplierObservation, SupplierState,
+        OrderLine, SKUState,
+    )
+    from .grader import grade
 except ImportError:
-    from models import SupplierAction, SupplierObservation, SupplierState
-
-
+    from .catalog import SKUS, SKU, Supplier, suppliers_for_sku
+    from ..models import (
+        SupplierAction, SupplierObservation, SupplierState,
+        OrderLine, SKUState,
+    )
+    from grader import grade
+ 
+ 
+# ---------------------------------------------------------------------------
+# Task configurations
+# ---------------------------------------------------------------------------
+ 
 TASKS: Dict[str, Dict[str, Any]] = {
     "easy": {
-        "description": "Prevent stockout over 7 days. Stock is critically low.",
-        "episode_length": 7,
-        "initial_stock": 10,
-        "base_demand": 15,
-        "demand_noise": 0.0,          
-        "lead_time_min": 2,
-        "lead_time_max": 2,           
-        "holding_cost": 0.1,
-        "stockout_penalty": 5.0,
+        "description": "Manage SKU-A inventory over 14 days. Single fast-mover SKU, 3 supplier choices.",
+        "episode_length": 14,
+        "active_skus": ["SKU-A"],
+        "initial_stock": {"SKU-A": 30},
         "order_fixed_cost": 5.0,
-        "budget_per_day": None,
-        "seasonal": False,
+        "budget_cap": None,
     },
     "medium": {
-        "description": "Minimise total cost over 30 days with variable demand and stochastic lead times.",
+        "description": "Manage all 3 SKUs over 30 days. Balance cost vs service level across supplier options.",
         "episode_length": 30,
-        "initial_stock": 80,
-        "base_demand": 20,
-        "demand_noise": 5.0,          
-        "lead_time_min": 2,
-        "lead_time_max": 5,
-        "holding_cost": 0.1,
-        "stockout_penalty": 5.0,
+        "active_skus": ["SKU-A", "SKU-B", "SKU-C"],
+        "initial_stock": {"SKU-A": 60, "SKU-B": 20, "SKU-C": 50},
         "order_fixed_cost": 10.0,
-        "budget_per_day": None,
-        "seasonal": False,
+        "budget_cap": None,
     },
     "hard": {
-        "description": "Minimise cost over 60 days with seasonal demand and a daily budget cap.",
+        "description": "All 3 SKUs over 60 days. Seasonal demand on SKU-C, budget cap per order line, unreliable suppliers.",
         "episode_length": 60,
-        "initial_stock": 100,
-        "base_demand": 20,
-        "demand_noise": 5.0,
-        "lead_time_min": 2,
-        "lead_time_max": 7,
-        "holding_cost": 0.1,
-        "stockout_penalty": 5.0,
+        "active_skus": ["SKU-A", "SKU-B", "SKU-C"],
+        "initial_stock": {"SKU-A": 80, "SKU-B": 25, "SKU-C": 60},
         "order_fixed_cost": 10.0,
-        "budget_per_day": 300,        
-        "seasonal": True,
+        "budget_cap": 500.0,        # max spend per order line (unit_cost × qty)
     },
 }
-
-WORST_CASE_COST = {
-    "easy": 350.0,
-    "medium": 3500.0,
-    "hard": 9000.0,
-}
-
-
+ 
+ 
+# ---------------------------------------------------------------------------
+# Per-SKU runtime state
+# ---------------------------------------------------------------------------
+ 
+class SKUInventory:
+    def __init__(self, sku: SKU, initial_stock: int, rng: random.Random):
+        self.sku = sku
+        self.stock = initial_stock
+        self.pending_qty = 0
+        self.days_to_arrival = 0
+        self.demand_history: List[float] = []
+        self.stockout_days = 0
+        self._rng = rng
+ 
+    def get_demand(self, day: int) -> float:
+        base = self.sku.base_demand
+        noise = self._rng.gauss(0, self.sku.demand_std) if self.sku.demand_std > 0 else 0.0
+        seasonal = 0.0
+        if self.sku.seasonal:
+            seasonal = self.sku.seasonal_amplitude * math.sin(
+                2 * math.pi * day / self.sku.seasonal_period
+            )
+        return max(0.0, base + seasonal + noise)
+ 
+    def rolling_forecast(self) -> float:
+        if not self.demand_history:
+            return round(self.sku.base_demand, 1)
+        window = self.demand_history[-3:]
+        return round(sum(window) / len(window), 1)
+ 
+    def receive_arrivals(self) -> int:
+        """Tick down lead time. Returns units received (0 if nothing arriving)."""
+        if self.pending_qty > 0:
+            self.days_to_arrival -= 1
+            if self.days_to_arrival <= 0:
+                received = self.pending_qty
+                self.stock += received
+                self.pending_qty = 0
+                self.days_to_arrival = 0
+                return received
+        return 0
+ 
+    def place_order(self, supplier: Supplier, quantity: int, rng: random.Random) -> int:
+        """Place an order if no order is in transit. Returns qty accepted (0 if blocked)."""
+        if self.pending_qty > 0:
+            return 0                          # already an order in transit
+        if quantity < supplier.moq:
+            quantity = supplier.moq           # enforce MOQ silently — agent should know
+        if quantity > supplier.max_order:
+            quantity = supplier.max_order
+        lead = rng.randint(supplier.lead_time_min, supplier.lead_time_max)
+        # Reliability check: unreliable suppliers add 2 extra days
+        if rng.random() > supplier.reliability:
+            lead += 2
+        self.pending_qty = quantity
+        self.days_to_arrival = lead
+        return quantity
+ 
+    def consume_demand(self, day: int) -> Tuple[int, int]:
+        """Consume demand. Returns (fulfilled, stockout_units)."""
+        demand = self.get_demand(day)
+        self.demand_history.append(demand)
+        demand_int = int(round(demand))
+        fulfilled = min(self.stock, demand_int)
+        stockout = max(0, demand_int - self.stock)
+        self.stock = max(0, self.stock - demand_int)
+        if stockout > 0:
+            self.stockout_days += 1
+        return fulfilled, stockout
+ 
+    def to_sku_state(self) -> SKUState:
+        return SKUState(
+            sku_id=self.sku.sku_id,
+            sku_name=self.sku.name,
+            stock_level=self.stock,
+            pending_order_qty=self.pending_qty,
+            days_to_arrival=self.days_to_arrival,
+            demand_forecast=self.rolling_forecast(),
+            stockout_today=False,             # filled in after consume_demand
+            available_suppliers=[
+                {
+                    "supplier_id": s.supplier_id,
+                    "name": s.name,
+                    "unit_cost": s.unit_cost,
+                    "lead_time_min": s.lead_time_min,
+                    "lead_time_max": s.lead_time_max,
+                    "moq": s.moq,
+                    "max_order": s.max_order,
+                    "reliability": s.reliability,
+                }
+                for s in self.sku.suppliers
+            ],
+        )
+ 
+ 
+# ---------------------------------------------------------------------------
+# Main environment
+# ---------------------------------------------------------------------------
+ 
 class SupplierEnvironment:
-    """
-    OpenEnv-compliant environment for the Supplier Order Timing agent.
-
-    The agent decides how many units to order each day.
-    An LLM agent reads the observation (as text) and returns an order_quantity.
-    """
-
     def __init__(self, task: str = "medium", seed: Optional[int] = None):
         if task not in TASKS:
-            raise ValueError(f"Unknown task '{task}'. Choose from: {list(TASKS.keys())}")
+            raise ValueError(f"Unknown task '{task}'. Valid: {list(TASKS.keys())}")
         self.task_name = task
         self.cfg = TASKS[task]
-        self.seed = seed
+        self._seed = seed
         self._rng = random.Random(seed)
-        self._episode_id: str = ""
-        self._reset_state()
-
-
-    def _reset_state(self) -> None:
-        self._episode_id = str(uuid.uuid4())[:8]
+        self._inventories: Dict[str, SKUInventory] = {}
+        self._episode_id = ""
         self._day = 0
-        self._stock = self.cfg["initial_stock"]
-        self._pending_order_qty = 0
-        self._days_to_arrival = 0
-        self._total_cost = 0.0
-        self._stockout_days = 0
         self._done = False
         self._last_reward = 0.0
-        self._demand_history: list[float] = []
+        self._last_cost_breakdown: Dict[str, float] = {}
+        self._total_cost = 0.0
+        self._procurement_spend = 0.0
+        self._orders_placed = 0
         self._budget_violations = 0
-
-    def _get_demand(self) -> float:
-        base = self.cfg["base_demand"]
-        noise = self.cfg["demand_noise"]
-        seasonal_mod = 0.0
-        if self.cfg["seasonal"]:
-            seasonal_mod = 10.0 * math.sin(2 * math.pi * self._day / 30)
-        raw = base + seasonal_mod
-        if noise > 0:
-            raw += self._rng.gauss(0, noise)
-        return max(0.0, raw)
-
-    def _rolling_forecast(self) -> float:
-        if not self._demand_history:
-            return float(self.cfg["base_demand"])
-        window = self._demand_history[-3:]
-        return round(sum(window) / len(window), 1)
-
-    def _build_observation(self, stockout_today: bool = False) -> SupplierObservation:
-        msg_parts = [
-            f"Day {self._day} of {self.cfg['episode_length']}.",
-            f"Stock on hand: {self._stock} units.",
-        ]
-        if self._pending_order_qty > 0:
-            msg_parts.append(
-                f"Pending order of {self._pending_order_qty} units arrives in "
-                f"{self._days_to_arrival} day(s)."
+        # Trace for grader
+        self._step_trace: List[Dict] = []
+        self._order_trace: List[Dict] = []
+ 
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+ 
+    def _init_inventories(self) -> None:
+        self._inventories = {}
+        for sku_id in self.cfg["active_skus"]:
+            sku = SKUS[sku_id]
+            init_stock = self.cfg["initial_stock"].get(sku_id, 50)
+            self._inventories[sku_id] = SKUInventory(sku, init_stock, self._rng)
+ 
+    def _build_message(self, stockouts: Dict[str, int]) -> str:
+        parts = [f"Day {self._day}/{self.cfg['episode_length']}."]
+        for sku_id, inv in self._inventories.items():
+            line = (
+                f"{sku_id} ({inv.sku.name}): "
+                f"stock={inv.stock}, forecast={inv.rolling_forecast()}/day"
             )
-        else:
-            msg_parts.append("No order currently in transit.")
-        msg_parts.append(f"Demand forecast (3-day avg): {self._rolling_forecast()} units/day.")
-        if stockout_today:
-            msg_parts.append("WARNING: Stockout occurred today — demand exceeded available stock.")
-        if self.cfg["budget_per_day"]:
-            msg_parts.append(f"Budget cap: max {self.cfg['budget_per_day']} units per order.")
-
+            if inv.pending_qty > 0:
+                line += f", order of {inv.pending_qty} units arriving in {inv.days_to_arrival}d"
+            if stockouts.get(sku_id, 0) > 0:
+                line += f" ⚠ STOCKOUT ({stockouts[sku_id]} unmet units)"
+            parts.append(line)
+        if self.cfg["budget_cap"]:
+            parts.append(f"Budget cap: max ${self.cfg['budget_cap']:.0f} spend per order line.")
+        parts.append("Suppliers available per SKU are listed in the observation.")
+        return " | ".join(parts)
+ 
+    def _build_observation(self, stockouts: Dict[str, int]) -> SupplierObservation:
+        sku_states = []
+        for sku_id, inv in self._inventories.items():
+            s = inv.to_sku_state()
+            s.stockout_today = stockouts.get(sku_id, 0) > 0
+            sku_states.append(s)
+ 
         return SupplierObservation(
-            stock_level=self._stock,
-            pending_order=self._pending_order_qty,
-            days_to_arrival=self._days_to_arrival,
-            demand_forecast=self._rolling_forecast(),
             day=self._day,
-            last_reward=round(self._last_reward, 2),
-            stockout_today=stockout_today,
-            message=" ".join(msg_parts),
+            episode_length=self.cfg["episode_length"],
+            skus=sku_states,
+            last_step_reward=round(self._last_reward, 2),
+            last_step_cost_breakdown={k: round(v, 2) for k, v in self._last_cost_breakdown.items()},
+            budget_cap=self.cfg["budget_cap"],
+            message=self._build_message(stockouts),
         )
-
-
+ 
+    def _live_score(self) -> float:
+        episode = self._build_episode_dict(stockouts={})
+        return grade(self.task_name, episode)
+ 
+    def _build_episode_dict(self, stockouts: Dict[str, int]) -> Dict[str, Any]:
+        return {
+            "task": self.task_name,
+            "total_cost": self._total_cost,
+            "steps": self._step_trace,
+            "orders": self._order_trace,
+            "budget_cap": self.cfg.get("budget_cap"),
+        }
+ 
+    # ------------------------------------------------------------------
+    # OpenEnv interface
+    # ------------------------------------------------------------------
+ 
     def reset(self, task: Optional[str] = None) -> SupplierObservation:
-        """Reset episode, optionally switching task."""
         if task and task in TASKS:
             self.task_name = task
             self.cfg = TASKS[task]
-        self._reset_state()
+        self._rng = random.Random(self._seed)
+        self._episode_id = str(uuid.uuid4())[:8]
         self._day = 1
-        return self._build_observation()
-
+        self._done = False
+        self._last_reward = 0.0
+        self._last_cost_breakdown = {}
+        self._total_cost = 0.0
+        self._procurement_spend = 0.0
+        self._orders_placed = 0
+        self._budget_violations = 0
+        self._step_trace = []
+        self._order_trace = []
+        self._init_inventories()
+        return self._build_observation(stockouts={})
+ 
     def step(self, action: SupplierAction) -> Tuple[SupplierObservation, float, bool, Dict]:
-        """
-        Process one day:
-        1. Receive any arriving order
-        2. Place new order (agent action)
-        3. Satisfy demand
-        4. Compute reward
-        5. Advance day
-        """
         if self._done:
             raise RuntimeError("Episode is done. Call reset() first.")
-
-        order_qty = action.order_quantity
-        budget_violated = False
-
-        if self._pending_order_qty > 0:
-            self._days_to_arrival -= 1
-            if self._days_to_arrival <= 0:
-                self._stock += self._pending_order_qty
-                self._pending_order_qty = 0
-                self._days_to_arrival = 0
-
-        order_placed = False
-        if order_qty > 0:
-            if self.cfg["budget_per_day"] and order_qty > self.cfg["budget_per_day"]:
+ 
+        cost_breakdown: Dict[str, float] = {
+            "holding": 0.0,
+            "stockout": 0.0,
+            "procurement": 0.0,
+            "order_fixed": 0.0,
+            "budget_penalty": 0.0,
+        }
+ 
+        # --- 1. Receive any arriving orders ---
+        for inv in self._inventories.values():
+            inv.receive_arrivals()
+ 
+        # --- 2. Process agent's order decisions ---
+        orders_by_sku = {ol.sku_id: ol for ol in action.orders if ol.quantity > 0}
+ 
+        for sku_id, order_line in orders_by_sku.items():
+            if sku_id not in self._inventories:
+                continue
+            inv = self._inventories[sku_id]
+            sku = inv.sku
+ 
+            # Validate supplier belongs to this SKU
+            valid_ids = {s.supplier_id for s in sku.suppliers}
+            if order_line.supplier_id not in valid_ids:
+                continue  # ignore invalid supplier silently
+ 
+            supplier = next(s for s in sku.suppliers if s.supplier_id == order_line.supplier_id)
+            qty = order_line.quantity
+ 
+            # Budget cap check (hard task)
+            order_spend = supplier.unit_cost * qty
+            budget_violated = False
+            if self.cfg["budget_cap"] and order_spend > self.cfg["budget_cap"]:
                 budget_violated = True
-                order_qty = self.cfg["budget_per_day"]  
                 self._budget_violations += 1
-
-            if self._pending_order_qty == 0:  
-                lead = self._rng.randint(
-                    self.cfg["lead_time_min"], self.cfg["lead_time_max"]
-                )
-                self._pending_order_qty = order_qty
-                self._days_to_arrival = lead
-                order_placed = True
-
-        demand = self._get_demand()
-        self._demand_history.append(demand)
-        demand_int = int(round(demand))
-        fulfilled = min(self._stock, demand_int)
-        stockout_units = max(0, demand_int - self._stock)
-        self._stock = max(0, self._stock - demand_int)
-        stockout_today = stockout_units > 0
-        if stockout_today:
-            self._stockout_days += 1
-
-        holding_cost = self.cfg["holding_cost"] * self._stock
-        stockout_cost = self.cfg["stockout_penalty"] * stockout_units
-        order_cost = self.cfg["order_fixed_cost"] if order_placed else 0.0
-        budget_penalty = 20.0 if budget_violated else 0.0
-
-        step_cost = holding_cost + stockout_cost + order_cost + budget_penalty
+                cost_breakdown["budget_penalty"] += 25.0
+                # Clamp qty to budget
+                qty = int(self.cfg["budget_cap"] // supplier.unit_cost)
+ 
+            actual_qty = inv.place_order(supplier, qty, self._rng)
+            if actual_qty > 0:
+                self._orders_placed += 1
+                procurement = supplier.unit_cost * actual_qty
+                self._procurement_spend += procurement
+                cost_breakdown["procurement"] += procurement
+                cost_breakdown["order_fixed"] += self.cfg["order_fixed_cost"]
+ 
+                self._order_trace.append({
+                    "day": self._day,
+                    "sku_id": sku_id,
+                    "supplier_id": supplier.supplier_id,
+                    "unit_cost": supplier.unit_cost,
+                    "quantity": actual_qty,
+                    "spend": round(procurement, 2),
+                    "budget_violated": budget_violated,
+                })
+ 
+        # --- 3. Consume demand for all active SKUs ---
+        stockouts: Dict[str, int] = {}
+        stockouts_today_by_sku: Dict[str, int] = {}
+        any_pending = any(inv.pending_qty > 0 for inv in self._inventories.values())
+ 
+        for sku_id, inv in self._inventories.items():
+            _, stockout_units = inv.consume_demand(self._day)
+            stockouts[sku_id] = stockout_units
+            stockouts_today_by_sku[sku_id] = stockout_units
+ 
+            # Holding cost on remaining stock
+            cost_breakdown["holding"] += inv.sku.holding_cost * inv.stock
+            # Stockout cost
+            cost_breakdown["stockout"] += inv.sku.stockout_penalty * stockout_units
+ 
+        # --- 4. Compute step reward ---
+        step_cost = sum(cost_breakdown.values())
         reward = -step_cost
         self._total_cost += step_cost
         self._last_reward = reward
-
+        self._last_cost_breakdown = cost_breakdown
+ 
+        # --- 5. Record step for grader ---
+        self._step_trace.append({
+            "day": self._day,
+            "stockouts_by_sku": stockouts_today_by_sku,
+            "stockout_today": any(v > 0 for v in stockouts_today_by_sku.values()),
+            "any_pending_order": any_pending,
+            "cost": round(step_cost, 2),
+        })
+ 
+        # --- 6. Advance day ---
         self._day += 1
         done = self._day > self.cfg["episode_length"]
         self._done = done
-
-        obs = self._build_observation(stockout_today=stockout_today)
+ 
+        score = self._live_score()
+        obs = self._build_observation(stockouts=stockouts)
         info = {
-            "demand": demand_int,
-            "fulfilled": fulfilled,
-            "stockout_units": stockout_units,
-            "order_placed": order_placed,
-            "budget_violated": budget_violated,
-            "score": self._compute_score(),
+            "stockouts_by_sku": stockouts,
+            "cost_breakdown": {k: round(v, 2) for k, v in cost_breakdown.items()},
+            "score": score,
+            "orders_placed_this_step": len([ol for ol in action.orders if ol.quantity > 0]),
         }
         return obs, round(reward, 2), done, info
-
+ 
     def state(self) -> SupplierState:
         return SupplierState(
             episode_id=self._episode_id,
             task=self.task_name,
             step_count=self._day - 1,
-            total_cost=round(self._total_cost, 2),
-            stockout_days=self._stockout_days,
             episode_length=self.cfg["episode_length"],
             done=self._done,
-            score=self._compute_score(),
+            total_cost=round(self._total_cost, 2),
+            total_procurement_spend=round(self._procurement_spend, 2),
+            stockout_days_by_sku={
+                sku_id: inv.stockout_days
+                for sku_id, inv in self._inventories.items()
+            },
+            orders_placed=self._orders_placed,
+            budget_violations=self._budget_violations,
+            current_score=self._live_score(),
         )
-
+ 
     def metadata(self) -> Dict[str, Any]:
         return {
             "name": "supplier_order_env",
-            "version": "1.0.0",
-            "description": "Supplier order timing environment for LLM agents.",
+            "version": "2.0.0",
+            "description": "Multi-SKU, multi-supplier inventory management for LLM agents.",
             "tasks": list(TASKS.keys()),
             "current_task": self.task_name,
+            "skus": list(SKUS.keys()),
         }
-
+ 
     def close(self) -> None:
         pass
-
-
-    def _compute_score(self) -> float:
-        """Compute current score for the active task."""
-        task = self.task_name
-        ep_len = self.cfg["episode_length"]
-        steps_run = max(1, self._day - 1)
-
-        if task == "easy":
-            return round(max(0.0, 1.0 - (self._stockout_days / ep_len)), 3)
-
-        elif task == "medium":
-            worst = WORST_CASE_COST["medium"]
-            cost_score = max(0.0, 1.0 - (self._total_cost / worst))
-            stockout_rate = self._stockout_days / max(1, steps_run)
-            stockout_score = max(0.0, 1.0 - stockout_rate * 2)
-            return round(0.6 * cost_score + 0.4 * stockout_score, 3)
-
-        elif task == "hard":
-            worst = WORST_CASE_COST["hard"]
-            cost_score = max(0.0, 1.0 - (self._total_cost / worst))
-            budget_score = max(0.0, 1.0 - (self._budget_violations / max(1, steps_run)))
-            return round(0.5 * cost_score + 0.5 * budget_score, 3)
-
-        return 0.0

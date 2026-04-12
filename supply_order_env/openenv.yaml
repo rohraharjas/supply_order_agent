@@ -1,70 +1,59 @@
+spec_version: 1
 name: supplier_order_env
-version: "1.0.0"
+type: environment
 description: >
-  Supplier Order Timing environment for LLM agents.
-  The agent decides how many units to order from a supplier each day,
-  balancing stockout risk against holding costs and order fees.
-  Includes three tasks of increasing difficulty: easy, medium, hard.
+  Multi-SKU, multi-supplier inventory ordering environment.
+  An LLM agent decides when to order, how much, and from which supplier
+  across 3 SKUs and 8 suppliers — balancing stockout risk, holding costs,
+  and procurement spend. Three tasks of increasing difficulty.
 
-author: hackathon-submission
+runtime:
+  type: docker
+
+app:
+  module: supplier_order_env.server.app
+  factory: app
+
+port: 8000
+
+tasks:
+  - id: easy
+    name: Prevent Stockout
+    description: >
+      Manage SKU-A over 14 days with deterministic demand (15 units/day)
+      and fixed 2-day lead time. Stock starts critically low at 30 units.
+      Choose the right supplier and order quantity to avoid stockouts.
+    difficulty: easy
+    episode_length: 14
+    reward_range: [-1200.0, 0.0]
+    score_range: [0.01, 0.99]
+
+  - id: medium
+    name: Minimise Total Cost
+    description: >
+      Manage 3 SKUs (fast-mover, slow-mover, seasonal) over 30 days.
+      Stochastic demand and variable lead times (2-5 days).
+      Choose suppliers by balancing unit cost against reliability and speed.
+    difficulty: medium
+    episode_length: 30
+    reward_range: [-12000.0, 0.0]
+    score_range: [0.01, 0.99]
+
+  - id: hard
+    name: Seasonal Demand + Budget Cap
+    description: >
+      All 3 SKUs over 60 days with seasonal demand on SKU-C.
+      A budget cap of $500 per order line constrains procurement decisions.
+      Unreliable cheap suppliers add uncertainty. Score rewards cost efficiency,
+      stockout avoidance, budget compliance, and lead-time anticipation.
+    difficulty: hard
+    episode_length: 60
+    reward_range: [-28000.0, 0.0]
+    score_range: [0.01, 0.99]
+
 tags:
   - openenv
   - logistics
   - inventory
   - supply-chain
   - llm-agent
-
-tasks:
-  - name: easy
-    description: Prevent stockout over 7 days with deterministic demand and fixed lead time.
-    difficulty: easy
-    episode_length: 7
-
-  - name: medium
-    description: Minimise total cost over 30 days with stochastic demand and variable lead times.
-    difficulty: medium
-    episode_length: 30
-
-  - name: hard
-    description: Minimise cost over 60 days with seasonal demand pattern and a daily budget cap on orders.
-    difficulty: hard
-    episode_length: 60
-
-action:
-  type: object
-  properties:
-    order_quantity:
-      type: integer
-      minimum: 0
-      maximum: 500
-      description: Number of units to order from supplier (0 = skip ordering today).
-
-observation:
-  type: object
-  properties:
-    stock_level:
-      type: integer
-    pending_order:
-      type: integer
-    days_to_arrival:
-      type: integer
-    demand_forecast:
-      type: number
-    day:
-      type: integer
-    last_reward:
-      type: number
-    stockout_today:
-      type: boolean
-    message:
-      type: string
-      description: Natural language summary for LLM consumption.
-
-reward:
-  description: >
-    Per-step reward = -(holding_cost × stock) - (stockout_penalty × unmet_demand) - (order_fixed_cost if order placed).
-    Continuous feedback at every step. Terminal score 0.0–1.0 via task-specific grader.
-
-server:
-  port: 8000
-  dockerfile: server/Dockerfile

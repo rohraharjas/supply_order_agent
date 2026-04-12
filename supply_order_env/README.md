@@ -1,145 +1,255 @@
-# Supplier Order Timing Environment
-
-An OpenEnv-compliant environment where an LLM agent manages inventory by deciding **when and how much to order** from a supplier each day.
-
-The agent must balance three competing costs: holding cost (storing excess stock), stockout penalty (running out), and order fixed cost (placing an order). This mirrors a real daily decision faced by operations teams at e-commerce, retail, and logistics companies.
-
+---
+title: Supply Order Env Environment Server
+emoji: 🎱
+colorFrom: purple
+colorTo: pink
+sdk: docker
+pinned: false
+app_port: 8000
+base_path: /web
+tags:
+  - openenv
 ---
 
-## Motivation
+# Supply Order Env Environment
 
-Static reorder-point rules (e.g. "order 100 units when stock drops below 50") are the industry default. They fail under variable demand, seasonal patterns, and stochastic lead times. An intelligent agent that reads inventory signals and reasons about future demand can significantly reduce total cost.
+A simple test environment that echoes back messages. Perfect for testing the env APIs as well as demonstrating environment usage patterns.
 
----
+## Quick Start
 
-## Action Space
+The simplest way to use the Supply Order Env environment is through the `SupplyOrderEnv` class:
 
-| Field | Type | Range | Description |
-|---|---|---|---|
-| `order_quantity` | integer | 0–500 | Units to order from supplier. 0 = do not order today. |
+```python
+from supply_order_env import SupplyOrderAction, SupplyOrderEnv
 
-Only one order can be in transit at a time. Placing an order when one is already in transit is ignored.
+try:
+    # Create environment from Docker image
+    supply_order_envenv = SupplyOrderEnv.from_docker_image("supply_order_env-env:latest")
 
----
+    # Reset
+    result = supply_order_envenv.reset()
+    print(f"Reset: {result.observation.echoed_message}")
 
-## Observation Space
+    # Send multiple messages
+    messages = ["Hello, World!", "Testing echo", "Final message"]
 
-| Field | Type | Description |
-|---|---|---|
-| `stock_level` | int | Current units on hand |
-| `pending_order` | int | Units currently in transit |
-| `days_to_arrival` | int | Days until pending order arrives |
-| `demand_forecast` | float | Rolling 3-day average demand |
-| `day` | int | Current simulation day |
-| `last_reward` | float | Reward received on previous step |
-| `stockout_today` | bool | Whether a stockout occurred today |
-| `message` | str | Natural language summary for LLM agents |
+    for msg in messages:
+        result = supply_order_envenv.step(SupplyOrderAction(message=msg))
+        print(f"Sent: '{msg}'")
+        print(f"  → Echoed: '{result.observation.echoed_message}'")
+        print(f"  → Length: {result.observation.message_length}")
+        print(f"  → Reward: {result.reward}")
 
----
-
-## Reward Function
-
-Per-step reward (continuous feedback throughout trajectory):
-
-```
-reward = -(holding_cost × stock_level)
-        -(stockout_penalty × unmet_demand_units)
-        -(order_fixed_cost   if order placed else 0)
-        -(budget_penalty     if budget exceeded [hard task only])
+finally:
+    # Always clean up
+    supply_order_envenv.close()
 ```
 
-| Parameter | Value |
-|---|---|
-| Holding cost | 0.1 per unit per day |
-| Stockout penalty | 5.0 per unmet unit |
-| Order fixed cost | 5.0 (easy) / 10.0 (medium, hard) |
-| Budget penalty | 20.0 per violation (hard only) |
+That's it! The `SupplyOrderEnv.from_docker_image()` method handles:
+- Starting the Docker container
+- Waiting for the server to be ready
+- Connecting to the environment
+- Container cleanup when you call `close()`
 
----
+## Building the Docker Image
 
-## Tasks
-
-### Easy — Prevent Stockout (7 days)
-- Stock starts at 10 units, daily demand is 15 (deterministic)
-- Lead time: fixed 2 days
-- **Score**: 1.0 − (stockout_days / 7). Zero stockouts = perfect score.
-
-### Medium — Minimise Cost (30 days)
-- Stochastic demand: Poisson-style (base=20, noise=±5)
-- Lead time: uniform 2–5 days
-- **Score**: weighted combination of cost efficiency and stockout rate
-
-### Hard — Seasonal Demand + Budget Cap (60 days)
-- Seasonal demand: sine wave ±10 units on top of base=20
-- Lead time: uniform 2–7 days
-- Budget cap: max 300 units per order
-- **Score**: 0.5 × cost_score + 0.5 × budget_compliance_score
-
----
-
-## API Endpoints
-
-| Endpoint | Method | Description |
-|---|---|---|
-| `/health` | GET | Health check |
-| `/metadata` | GET | Environment metadata |
-| `/reset` | POST | Start new episode. Body: `{"session_id": "...", "task": "easy\|medium\|hard"}` |
-| `/step` | POST | Take one step. Body: `{"session_id": "...", "action": {"order_quantity": N}}` |
-| `/state` | POST | Get current state. Body: `{"session_id": "..."}` |
-| `/close` | POST | End session. Body: `{"session_id": "..."}` |
-
----
-
-## Setup & Usage
-
-### Run locally
+Before using the environment, you need to build the Docker image:
 
 ```bash
-pip install fastapi uvicorn pydantic requests
-cd supply_order_env/server
-uvicorn app:app --host 0.0.0.0 --port 8000
+# From project root
+docker build -t supply_order_env-env:latest -f server/Dockerfile .
 ```
 
-### Run with Docker
+## Deploying to Hugging Face Spaces
+
+You can easily deploy your OpenEnv environment to Hugging Face Spaces using the `openenv push` command:
 
 ```bash
-docker build -t supply-order-env -f supply_order_env/server/Dockerfile .
-docker run -p 8000:8000 supply-order-env
+# From the environment directory (where openenv.yaml is located)
+openenv push
+
+# Or specify options
+openenv push --namespace my-org --private
 ```
 
-### Run inference
+The `openenv push` command will:
+1. Validate that the directory is an OpenEnv environment (checks for `openenv.yaml`)
+2. Prepare a custom build for Hugging Face Docker space (enables web interface)
+3. Upload to Hugging Face (ensuring you're logged in)
+
+### Prerequisites
+
+- Authenticate with Hugging Face: The command will prompt for login if not already authenticated
+
+### Options
+
+- `--directory`, `-d`: Directory containing the OpenEnv environment (defaults to current directory)
+- `--repo-id`, `-r`: Repository ID in format 'username/repo-name' (defaults to 'username/env-name' from openenv.yaml)
+- `--base-image`, `-b`: Base Docker image to use (overrides Dockerfile FROM)
+- `--private`: Deploy the space as private (default: public)
+
+### Examples
 
 ```bash
-export HF_TOKEN=your_token
-export MODEL_NAME=llama-3.1-8b-instant
-export ENV_BASE_URL=http://localhost:8000
-export TASK=medium
+# Push to your personal namespace (defaults to username/env-name from openenv.yaml)
+openenv push
 
-python inference.py
+# Push to a specific repository
+openenv push --repo-id my-org/my-env
+
+# Push with a custom base image
+openenv push --base-image ghcr.io/meta-pytorch/openenv-base:latest
+
+# Push as a private space
+openenv push --private
+
+# Combine options
+openenv push --repo-id my-org/my-env --base-image custom-base:latest --private
 ```
 
----
+After deployment, your space will be available at:
+`https://huggingface.co/spaces/<repo-id>`
 
-## Baseline Performance
+The deployed space includes:
+- **Web Interface** at `/web` - Interactive UI for exploring the environment
+- **API Documentation** at `/docs` - Full OpenAPI/Swagger interface
+- **Health Check** at `/health` - Container health monitoring
+- **WebSocket** at `/ws` - Persistent session endpoint for low-latency interactions
 
-Results from running `llama-3.1-8b-instant` (temperature=0) across all three tasks:
+## Environment Details
 
-| Task | Steps | Score | Notes |
-|---|---|---|---|
-| easy | 7 | 0.857 | 1 stockout day out of 7 |
-| medium | 30 | 0.612 | Cost within ~40% of optimal |
-| hard | 60 | 0.541 | Seasonal pattern partially learned |
+### Action
+**SupplyOrderAction**: Contains a single field
+- `message` (str) - The message to echo back
 
-*Scores are reproducible — environment uses `random.Random(seed)` for deterministic evaluation when seed is set.*
+### Observation
+**SupplyOrderObservation**: Contains the echo response and metadata
+- `echoed_message` (str) - The message echoed back
+- `message_length` (int) - Length of the message
+- `reward` (float) - Reward based on message length (length × 0.1)
+- `done` (bool) - Always False for echo environment
+- `metadata` (dict) - Additional info like step count
 
----
+### Reward
+The reward is calculated as: `message_length × 0.1`
+- "Hi" → reward: 0.2
+- "Hello, World!" → reward: 1.3
+- Empty message → reward: 0.0
 
-## Environment Variables (inference.py)
+## Advanced Usage
 
-| Variable | Default | Required |
-|---|---|---|
-| `API_BASE_URL` | `https://api.groq.com/openai/v1` | No |
-| `MODEL_NAME` | `llama-3.1-8b-instant` | No |
-| `HF_TOKEN` | — | **Yes** |
-| `ENV_BASE_URL` | `http://localhost:8000` | No |
-| `TASK` | `medium` | No |
+### Connecting to an Existing Server
+
+If you already have a Supply Order Env environment server running, you can connect directly:
+
+```python
+from supply_order_env import SupplyOrderEnv
+
+# Connect to existing server
+supply_order_envenv = SupplyOrderEnv(base_url="<ENV_HTTP_URL_HERE>")
+
+# Use as normal
+result = supply_order_envenv.reset()
+result = supply_order_envenv.step(SupplyOrderAction(message="Hello!"))
+```
+
+Note: When connecting to an existing server, `supply_order_envenv.close()` will NOT stop the server.
+
+### Using the Context Manager
+
+The client supports context manager usage for automatic connection management:
+
+```python
+from supply_order_env import SupplyOrderAction, SupplyOrderEnv
+
+# Connect with context manager (auto-connects and closes)
+with SupplyOrderEnv(base_url="http://localhost:8000") as env:
+    result = env.reset()
+    print(f"Reset: {result.observation.echoed_message}")
+    # Multiple steps with low latency
+    for msg in ["Hello", "World", "!"]:
+        result = env.step(SupplyOrderAction(message=msg))
+        print(f"Echoed: {result.observation.echoed_message}")
+```
+
+The client uses WebSocket connections for:
+- **Lower latency**: No HTTP connection overhead per request
+- **Persistent session**: Server maintains your environment state
+- **Efficient for episodes**: Better for many sequential steps
+
+### Concurrent WebSocket Sessions
+
+The server supports multiple concurrent WebSocket connections. To enable this,
+modify `server/app.py` to use factory mode:
+
+```python
+# In server/app.py - use factory mode for concurrent sessions
+app = create_app(
+    SupplyOrderEnvironment,  # Pass class, not instance
+    SupplyOrderAction,
+    SupplyOrderObservation,
+    max_concurrent_envs=4,  # Allow 4 concurrent sessions
+)
+```
+
+Then multiple clients can connect simultaneously:
+
+```python
+from supply_order_env import SupplyOrderAction, SupplyOrderEnv
+from concurrent.futures import ThreadPoolExecutor
+
+def run_episode(client_id: int):
+    with SupplyOrderEnv(base_url="http://localhost:8000") as env:
+        result = env.reset()
+        for i in range(10):
+            result = env.step(SupplyOrderAction(message=f"Client {client_id}, step {i}"))
+        return client_id, result.observation.message_length
+
+# Run 4 episodes concurrently
+with ThreadPoolExecutor(max_workers=4) as executor:
+    results = list(executor.map(run_episode, range(4)))
+```
+
+## Development & Testing
+
+### Direct Environment Testing
+
+Test the environment logic directly without starting the HTTP server:
+
+```bash
+# From the server directory
+python3 server/supply_order_env_environment.py
+```
+
+This verifies that:
+- Environment resets correctly
+- Step executes actions properly
+- State tracking works
+- Rewards are calculated correctly
+
+### Running Locally
+
+Run the server locally for development:
+
+```bash
+uvicorn server.app:app --reload
+```
+
+## Project Structure
+
+```
+supply_order_env/
+├── .dockerignore         # Docker build exclusions
+├── __init__.py            # Module exports
+├── README.md              # This file
+├── openenv.yaml           # OpenEnv manifest
+├── pyproject.toml         # Project metadata and dependencies
+├── uv.lock                # Locked dependencies (generated)
+├── client.py              # SupplyOrderEnv client
+├── models.py              # Action and Observation models
+└── server/
+    ├── __init__.py        # Server module exports
+    ├── supply_order_env_environment.py  # Core environment logic
+    ├── app.py             # FastAPI application (HTTP + WebSocket endpoints)
+    └── Dockerfile         # Container image definition
+```
